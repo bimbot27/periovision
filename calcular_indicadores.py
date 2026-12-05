@@ -97,7 +97,7 @@ def main() -> dict:
 
     prot = datos.audit_data_protection(ROOT / "datos")
     add("I11", "Protección de datos", "No auditada", prot["indicador_I11"], "100 %", _state((prot["indicador_I11"] or 0) / 100, 1.0),
-        f"Auditoría de {prot['revisados']} archivos de datos/ + pruebas 31–40, 87–94, 101, 122–123")
+        f"Auditoría de {prot['revisados']} registros de la base de datos + pruebas 31–40, 87–94, 101, 122–123")
 
     trace = json.loads((EVID / "trazabilidad.json").read_text(encoding="utf-8")) if (EVID / "trazabilidad.json").exists() else None
     i12 = trace["con_prueba_y_evidencia"] / trace["total"] if trace else None

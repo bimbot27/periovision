@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw
 os.environ.setdefault('YOLO_AUTOINSTALL', 'false')
 os.environ.setdefault('YOLO_OFFLINE', 'true')
 
-VERSION = 'periovision-1.2.1'
+VERSION = 'periovision-1.3.0'
 LICENSE_NOTICE = ('Incluye Ultralytics YOLO (AGPL-3.0): los usuarios pueden solicitar el código fuente '
                   'correspondiente al responsable del proyecto.')
 MAX_BYTES = 20 * 1024 * 1024

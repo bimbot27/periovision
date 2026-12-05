@@ -29,12 +29,12 @@ import core
 from auth import (ROLES, SPECIALTIES, AuthError, UserStore, display_name, generate_password,
                   profile_complete)
 from core import Case, ProductError, YoloDetector, draw_detections
+from db import load_settings, save_settings
 from informe import CaseArchive, build_report
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PERIOVISION_DATA", ROOT / "datos"))  # alternativa solo para pruebas
 MODEL_PATH = ROOT / "best.pt"
-CONFIG_PATH = DATA / "config.json"
 BACKUPS = DATA / "respaldos"
 EVIDENCE = ROOT / "evidencias"
 WORK = Path(tempfile.gettempdir()) / "periovision"
@@ -48,15 +48,11 @@ archive = CaseArchive(DATA / "casos")
 
 # ─────────────────────────────── utilidades ───────────────────────────────
 def load_config() -> dict:
-    try:
-        return {**DEFAULTS, **json.loads(CONFIG_PATH.read_text(encoding="utf-8"))}
-    except (FileNotFoundError, json.JSONDecodeError):
-        return dict(DEFAULTS)
+    return load_settings(store.db, DEFAULTS)
 
 
 def save_config(cfg: dict) -> None:
-    DATA.mkdir(exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    save_settings(store.db, cfg)
 
 
 def esc(value) -> str:
@@ -113,7 +109,7 @@ def cloud_bootstrap() -> str:
     if not cfg:
         return "sin secrets"
     done = []
-    if not store.path.exists() and cfg.get("admin_user") and cfg.get("admin_password"):
+    if store.count() == 0 and cfg.get("admin_user") and cfg.get("admin_password"):
         store.create_user(cfg["admin_user"], cfg["admin_password"], "administrador", actor="despliegue", must_change=True)
         done.append("administrador inicial")
     if not MODEL_PATH.exists() and cfg.get("model_url"):
@@ -668,8 +664,9 @@ def history_page() -> None:
     r = next(x for x in rows if x["codigo_caso"] == code)
     a, b = st.columns([1, 1], gap="large")
     with a:
-        if archive.image(code).exists():
-            st.image(str(archive.image(code)), width="stretch", caption=f"Imagen analizada · {code}")
+        image = archive.image(code)
+        if image:
+            st.image(image, width="stretch", caption=f"Imagen analizada · {code}")
     with b:
         p = r["profesional"]
         st.markdown(f'{result_pill(r["resultado_validacion"])}', unsafe_allow_html=True)
@@ -705,11 +702,12 @@ def status_page() -> None:
         ("Modelo", f'<span class="{"pv-ok" if active else "pv-bad"}">{"Activo" if active else ("Sin autorizar" if model_ok else "Ausente")}</span>',
          f"{MODEL_PATH.stat().st_size / 1e6:.1f} MB" if model_ok else "best.pt no encontrado"),
         ("Usuarios", str(len(users)), f'{sum(u["bloqueado"] for u in users)} bloqueado(s)'),
-        ("Casos validados", str(len(reports)), f"{archive.size_mb():.1f} MB en disco"),
+        ("Casos validados", str(len(reports)), f"{archive.size_mb():.1f} MB en la base de datos"),
         ("Pruebas QA", f'<span class="{"pv-ok" if qa and qa["dictamen"] == "APTA" else "pv-warn"}">'
                        f'{esc(qa["dictamen"]) if qa else "Sin ejecutar"}</span>',
          f'{qa["aprobadas"]}/{qa["total"]} aprobadas' if qa else ""),
     ])
+    st.caption(f"Base de datos: {store.db.describe()} · {store.count()} usuario(s), {len(reports)} caso(s) registrados")
     section("Calibración vigente")
     table(["Parámetro", "Valor"], [
         ["Confianza mínima", f'{cfg["conf"]:.0%}'], ["Tamaño de análisis", f'{cfg["imgsz"]} px'],
@@ -903,7 +901,7 @@ def audit_page() -> None:
         table(["Fecha", "Evento", "Usuario", "Actor", "Detalle"],
               [[datetime.fromisoformat(r["utc"]).astimezone().strftime("%d/%m/%Y %H:%M:%S"), r["evento"].replace("_", " "),
                 r["usuario"], r["actor"], r["detalle"]] for r in rows[:150]], caption=f"{len(rows)} eventos (más recientes primero)")
-        st.download_button("Descargar auditoría (JSONL)", store.audit_path.read_bytes(), file_name="auditoria.jsonl")
+        st.download_button("Descargar auditoría (JSONL)", store.audit_jsonl(), file_name="auditoria.jsonl")
     else:
         st.info("Aún no hay eventos.")
     section("Mantenimiento")
@@ -1079,8 +1077,9 @@ def backups_page() -> None:
         data, manifest = datos.create_backup(DATA)
         path = datos.backup_path(folder)
         path.write_bytes(data)
-        store.audit("respaldo_creado", me, detail=f"{path.name}:{len(manifest['archivos'])} archivos")
-        st.success(f"Respaldo creado: {len(manifest['archivos'])} archivos.")
+        rows = sum(manifest["filas"].values())
+        store.audit("respaldo_creado", me, detail=f"{path.name}:{len(manifest['archivos'])} tablas, {rows} filas")
+        st.success(f"Respaldo creado: {len(manifest['archivos'])} tablas, {rows} filas.")
     backups = sorted(folder.glob("respaldo_*.zip"), reverse=True) if folder.exists() else []
     if backups:
         table(["Respaldo", "Fecha", "Tamaño"], [[b.name, datetime.fromtimestamp(b.stat().st_mtime).strftime("%d/%m/%Y %H:%M"),
@@ -1089,7 +1088,7 @@ def backups_page() -> None:
         pick = st.selectbox("Descargar respaldo", [b.name for b in backups])
         st.download_button("Descargar", (folder / pick).read_bytes(), file_name=pick, icon=":material/download:")
     section("Restaurar")
-    st.warning("Restaurar reemplaza usuarios, configuración, auditoría y casos por los del respaldo. "
+    st.warning("Restaurar reemplaza en la base de datos los usuarios, la configuración, la auditoría y los casos por los del respaldo. "
                "Antes se guarda un respaldo del estado actual.")
     up = st.file_uploader("Respaldo (.zip)", type=["zip"], key="restore")
     confirm = st.checkbox("Entiendo que se reemplazarán los datos actuales")
@@ -1099,8 +1098,13 @@ def backups_page() -> None:
             pre, _ = datos.create_backup(DATA)
             datos.backup_path(folder, "_previo").write_bytes(pre)
             report = datos.restore_backup(up.getvalue(), DATA)
-            store.audit("respaldo_restaurado", me, detail=f"{report['archivos']} archivos en {report['segundos']} s")
-            st.success(f"Restaurados {report['archivos']} archivos en {report['segundos']} s; huellas verificadas.")
+            rows = sum(report["filas"].values())
+            store.audit("respaldo_restaurado", me, detail=f"{report['archivos']} tablas, {rows} filas en {report['segundos']} s")
+            if report["verificado"]:
+                st.success(f"Restauradas {report['archivos']} tablas ({rows} filas) en {report['segundos']} s; "
+                           "huellas y conteos verificados.")
+            else:
+                st.error("La restauración terminó, pero los conteos no coinciden con el manifiesto. Revise la auditoría.")
         except ProductError as e:
             st.error(str(e))
 

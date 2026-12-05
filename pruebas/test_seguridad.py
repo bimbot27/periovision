@@ -21,11 +21,11 @@ class SeguridadTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_31_contrasena_no_se_guarda_en_claro(self):
-        raw = self.store.path.read_text(encoding="utf-8")
+        rows = self.store.db.all("SELECT * FROM usuarios WHERE usuario = 'admin'")
+        raw = json.dumps(rows, default=str)
         self.assertNotIn(GOOD, raw)
-        record = json.loads(raw)["admin"]["password"]
-        self.assertEqual(record["algorithm"], "pbkdf2_sha256")
-        self.assertGreaterEqual(record["iterations"], 600_000)
+        self.assertEqual(rows[0]["pwd_algoritmo"], "pbkdf2_sha256")
+        self.assertGreaterEqual(rows[0]["pwd_iteraciones"], 600_000)
 
     def test_32_sal_unica_por_usuario(self):
         a = auth.hash_password(GOOD); b = auth.hash_password(GOOD)
@@ -79,7 +79,7 @@ class SeguridadTests(unittest.TestCase):
         with self.assertRaises(AuthError):
             self.store.authenticate("usuario", GOOD + "x")
         self.assertEqual(self.store.authenticate("usuario", "Nueva-Clave-2027")["rol"], "usuario")
-        log = self.store.audit_path.read_text(encoding="utf-8")
+        log = self.store.audit_jsonl().decode("utf-8")
         self.assertIn("contrasena_cambiada", log)
         self.assertNotIn("Nueva-Clave-2027", log); self.assertNotIn(GOOD, log)
 

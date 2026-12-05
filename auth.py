@@ -13,13 +13,14 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 import re
 import secrets
 import string
 import threading
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+
+
+from db import get_database, iso, utc_now
 
 ROLES = ("administrador", "usuario")
 ITERATIONS = 600_000
@@ -150,73 +151,94 @@ def generate_password(length: int = 16) -> str:
 
 
 class UserStore:
-    """Almacén JSON con escritura atómica. Ruta por defecto: datos/usuarios.json."""
+    """Usuarios y auditoría en la base de datos (tablas usuarios y auditoria; ver sql/).
 
-    def __init__(self, path: str | Path, audit_path: str | Path | None = None):
-        self.path = Path(path)
-        self.audit_path = Path(audit_path) if audit_path else self.path.with_name("auditoria.jsonl")
+    `target`: URL de la base, objeto Database o ruta de la carpeta de datos (ver db.get_database).
+    """
 
-    # ---------- persistencia ----------
-    def _load(self) -> dict:
-        if not self.path.exists():
-            return {}
-        return json.loads(self.path.read_text(encoding="utf-8"))
+    def __init__(self, target):
+        self.db = get_database(target)
 
-    def _save(self, users: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(users, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+    # ---------- conversión fila ↔ diccionario ----------
+    @staticmethod
+    def _profile(row: dict) -> dict:
+        p = {k: str(row.get(k) or "") for k in PROFILE_FIELDS}
+        p["fecha_nacimiento"] = iso(row.get("fecha_nacimiento")) or ""
+        return p if any(p.values()) else {}
 
+    @staticmethod
+    def _password(row: dict) -> dict:
+        return {"algorithm": row["pwd_algoritmo"], "iterations": row["pwd_iteraciones"],
+                "salt": row["pwd_sal"], "hash": row["pwd_hash"]}
+
+    def _get(self, conn, username: str, lock: bool = False) -> dict | None:
+        sql = "SELECT * FROM usuarios WHERE usuario = :u @lock" if lock else "SELECT * FROM usuarios WHERE usuario = :u"
+        found = self.db.rows(conn, sql, u=username)
+        return found[0] if found else None
+
+    def _require(self, conn, username: str) -> dict:
+        row = self._get(conn, username, lock=True)
+        if row is None:
+            raise AuthError("Usuario no encontrado.")
+        return row
+
+    @staticmethod
+    def _profile_params(profile: dict) -> dict:
+        return {k: (profile.get(k) or None) for k in PROFILE_FIELDS}
+
+    # ---------- auditoría ----------
     def audit(self, event: str, username: str = "", actor: str = "", detail: str = "") -> None:
-        self.audit_path.parent.mkdir(parents=True, exist_ok=True)
-        row = {"utc": _now().isoformat(timespec="seconds"), "evento": event,
-               "usuario": username, "actor": actor, "detalle": detail}
-        with _lock, self.audit_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self.db.run("INSERT INTO auditoria (utc, evento, usuario, actor, detalle) "
+                    "VALUES (@ts(:utc), :e, :u, :a, :d)",
+                    utc=utc_now(), e=event[:40], u=(username or "")[:40], a=(actor or "")[:40],
+                    d=(detail or "")[:300])
 
     def read_audit(self, limit: int = 200) -> list[dict]:
-        if not self.audit_path.exists():
-            return []
-        lines = self.audit_path.read_text(encoding="utf-8").splitlines()[-limit:]
-        return [json.loads(line) for line in reversed(lines) if line.strip()]
+        rows = self.db.all("SELECT utc, evento, usuario, actor, detalle FROM auditoria ORDER BY id DESC LIMIT :n",
+                           n=int(limit))
+        return [{**r, "utc": iso(r["utc"])} for r in rows]
+
+    def audit_jsonl(self) -> bytes:
+        """Exportación completa de la auditoría en JSON Lines (de la más antigua a la más reciente)."""
+        rows = self.db.all("SELECT utc, evento, usuario, actor, detalle FROM auditoria ORDER BY id")
+        return "".join(json.dumps({**r, "utc": iso(r["utc"])}, ensure_ascii=False) + "\n"
+                       for r in rows).encode("utf-8")
 
     # ---------- consultas ----------
+    def count(self) -> int:
+        return self.db.count("usuarios")
+
     def list_users(self) -> list[dict]:
-        with _lock:
-            users = self._load()
-        return [{"usuario": name, "rol": u["role"], "creado": u["created"],
-                 "ultimo_acceso": u.get("last_login"), "bloqueado": self._is_locked(u),
-                 "intentos_fallidos": u.get("failed", 0), "debe_cambiar": u.get("must_change", False),
-                 "perfil": u.get("profile", {})}
-                for name, u in sorted(users.items())]
+        rows = self.db.all("SELECT * FROM usuarios ORDER BY usuario")
+        return [{"usuario": r["usuario"], "rol": r["rol"], "creado": iso(r["creado_utc"]),
+                 "ultimo_acceso": iso(r["ultimo_acceso_utc"]), "bloqueado": self._is_locked(r),
+                 "intentos_fallidos": r["intentos_fallidos"], "debe_cambiar": bool(r["debe_cambiar"]),
+                 "perfil": self._profile(r)} for r in rows]
 
     def get_profile(self, username: str) -> dict:
-        with _lock:
-            return dict(self._load().get(username, {}).get("profile", {}))
+        row = self.db.one("SELECT * FROM usuarios WHERE usuario = :u", u=username)
+        return self._profile(row) if row else {}
 
     def update_profile(self, username: str, profile: dict, actor: str, allow_cop: bool = False) -> dict:
         """Actualiza los datos generales. Solo el administrador (allow_cop) puede cambiar el COP."""
-        with _lock:
-            users = self._load()
-            if username not in users:
-                raise AuthError("Usuario no encontrado.")
-            current = users[username].get("profile", {})
-            if not allow_cop and current.get("cop"):
-                profile = {**profile, "cop": current["cop"]}
-            clean = validate_profile(profile, users[username]["role"])
-            users[username]["profile"] = clean
-            self._save(users)
+        with _lock, self.db.tx() as conn:
+            row = self._require(conn, username)
+            if not allow_cop and row.get("cop"):
+                profile = {**profile, "cop": row["cop"]}
+            clean = validate_profile(profile, row["rol"])
+            conn.execute(self.db.sql("UPDATE usuarios SET nombres = :nombres, apellidos = :apellidos, correo = :correo, "
+                              "cop = :cop, especialidad = :especialidad, "
+                              "fecha_nacimiento = @date(:fecha_nacimiento) WHERE usuario = :u"),
+                         {**self._profile_params(clean), "u": username})
         self.audit("perfil_actualizado", username, actor)
         return clean
 
     def exists(self, username: str) -> bool:
-        with _lock:
-            return username in self._load()
+        return self.db.one("SELECT 1 AS x FROM usuarios WHERE usuario = :u", u=username) is not None
 
     @staticmethod
     def _is_locked(user: dict) -> bool:
-        until = user.get("locked_until")
+        until = iso(user.get("bloqueado_hasta"))
         return bool(until) and datetime.fromisoformat(until) > _now()
 
     # ---------- altas y cambios ----------
@@ -227,111 +249,113 @@ class UserStore:
             raise AuthError("Rol no permitido. Use administrador o usuario.")
         validate_password(password, username)
         clean_profile = validate_profile(profile, role) if profile and any(profile.values()) else {}
-        with _lock:
-            users = self._load()
-            if username in users:
+        pwd = hash_password(password)
+        with _lock, self.db.tx() as conn:
+            if self._get(conn, username) is not None:
                 raise AuthError("Ese usuario ya existe.")
-            users[username] = {"role": role, "password": hash_password(password),
-                               "created": _now().isoformat(timespec="seconds"),
-                               "failed": 0, "locked_until": None, "last_login": None,
-                               "must_change": must_change, "profile": clean_profile}
-            self._save(users)
+            conn.execute(self.db.sql(
+                "INSERT INTO usuarios (usuario, rol, pwd_algoritmo, pwd_iteraciones, pwd_sal, pwd_hash, creado_utc, "
+                "intentos_fallidos, debe_cambiar, nombres, apellidos, correo, cop, especialidad, fecha_nacimiento) "
+                "VALUES (:u, :rol, :alg, :it, :sal, :hash, @ts(:creado), 0, :dc, :nombres, :apellidos, "
+                ":correo, :cop, :especialidad, @date(:fecha_nacimiento))"),
+                {"u": username, "rol": role, "alg": pwd["algorithm"], "it": pwd["iterations"], "sal": pwd["salt"],
+                 "hash": pwd["hash"], "creado": utc_now(), "dc": bool(must_change),
+                 **self._profile_params(clean_profile)})
         self.audit("usuario_creado", username, actor, role)
 
     def authenticate(self, username: str, password: str) -> dict:
-        """Devuelve {'usuario','rol','debe_cambiar'} o lanza AuthError con mensaje genérico."""
+        """Devuelve {'usuario','rol','debe_cambiar','perfil'} o lanza AuthError con mensaje genérico."""
         try:
             username = validate_username(username)
         except AuthError:
             verify_password(password or "", _DUMMY)
             raise AuthError(GENERIC_ERROR) from None
-        with _lock:
-            users = self._load()
-            user = users.get(username)
+        event, detail, error = "", "", ""
+        with _lock, self.db.tx() as conn:
+            user = self._get(conn, username, lock=True)
             if user is None:
                 verify_password(password or "", _DUMMY)  # tiempo similar al de un usuario real
-                self.audit("acceso_fallido", username, detail="usuario inexistente")
-                raise AuthError(GENERIC_ERROR)
-            if self._is_locked(user):
-                self.audit("acceso_bloqueado", username)
-                raise AuthError(f"Cuenta bloqueada temporalmente por intentos fallidos. Intente en {LOCK_MINUTES} minutos o contacte al administrador.")
-            if not verify_password(password or "", user["password"]):
-                user["failed"] = user.get("failed", 0) + 1
-                if user["failed"] >= MAX_FAILED:
-                    user["locked_until"] = (_now() + timedelta(minutes=LOCK_MINUTES)).isoformat()
-                    user["failed"] = 0
-                    self.audit("cuenta_bloqueada", username, detail=f"{MAX_FAILED} intentos fallidos")
+                event, detail, error = "acceso_fallido", "usuario inexistente", GENERIC_ERROR
+            elif self._is_locked(user):
+                event = "acceso_bloqueado"
+                error = (f"Cuenta bloqueada temporalmente por intentos fallidos. Intente en {LOCK_MINUTES} "
+                         "minutos o contacte al administrador.")
+            elif not verify_password(password or "", self._password(user)):
+                failed = user["intentos_fallidos"] + 1
+                if failed >= MAX_FAILED:
+                    until = (_now() + timedelta(minutes=LOCK_MINUTES)).isoformat()
+                    conn.execute(self.db.sql("UPDATE usuarios SET intentos_fallidos = 0, "
+                                      "bloqueado_hasta = @ts(:h) WHERE usuario = :u"),
+                                 {"h": until, "u": username})
+                    event, detail = "cuenta_bloqueada", f"{MAX_FAILED} intentos fallidos"
                 else:
-                    self.audit("acceso_fallido", username, detail=f"intento {user['failed']}")
-                self._save(users)
-                raise AuthError(GENERIC_ERROR)
-            user["failed"] = 0
-            user["locked_until"] = None
-            user["last_login"] = _now().isoformat(timespec="seconds")
-            self._save(users)
-        self.audit("acceso_correcto", username, detail=user["role"])
-        return {"usuario": username, "rol": user["role"], "debe_cambiar": user.get("must_change", False),
-                "perfil": user.get("profile", {})}
+                    conn.execute(self.db.sql("UPDATE usuarios SET intentos_fallidos = :f WHERE usuario = :u"),
+                                 {"f": failed, "u": username})
+                    event, detail = "acceso_fallido", f"intento {failed}"
+                error = GENERIC_ERROR
+            else:
+                conn.execute(self.db.sql("UPDATE usuarios SET intentos_fallidos = 0, bloqueado_hasta = NULL, "
+                                  "ultimo_acceso_utc = @ts(:t) WHERE usuario = :u"),
+                             {"t": utc_now(), "u": username})
+        if error:
+            self.audit(event, username, detail=detail)
+            raise AuthError(error)
+        self.audit("acceso_correcto", username, detail=user["rol"])
+        return {"usuario": username, "rol": user["rol"], "debe_cambiar": bool(user["debe_cambiar"]),
+                "perfil": self._profile(user)}
 
     def change_password(self, username: str, current: str, new: str) -> None:
-        with _lock:
-            users = self._load()
-            user = users.get(username)
-            if user is None or not verify_password(current or "", user["password"]):
+        with _lock, self.db.tx() as conn:
+            user = self._get(conn, username, lock=True)
+            if user is None or not verify_password(current or "", self._password(user)):
                 raise AuthError("La contraseña actual no es correcta.")
             if current == new:
                 raise AuthError("La nueva contraseña debe ser distinta de la actual.")
             validate_password(new, username)
-            user["password"] = hash_password(new)
-            user["must_change"] = False
-            self._save(users)
+            self._set_password(conn, username, new, must_change=False)
         self.audit("contrasena_cambiada", username, username)
+
+    def _set_password(self, conn, username: str, new: str, must_change: bool) -> None:
+        pwd = hash_password(new)
+        conn.execute(self.db.sql("UPDATE usuarios SET pwd_algoritmo = :alg, pwd_iteraciones = :it, pwd_sal = :sal, "
+                          "pwd_hash = :hash, debe_cambiar = :dc, intentos_fallidos = 0, bloqueado_hasta = NULL "
+                          "WHERE usuario = :u"),
+                     {"alg": pwd["algorithm"], "it": pwd["iterations"], "sal": pwd["salt"], "hash": pwd["hash"],
+                      "dc": must_change, "u": username})
 
     def reset_password(self, username: str, new: str, actor: str) -> None:
         validate_password(new, username)
-        with _lock:
-            users = self._load()
-            if username not in users:
-                raise AuthError("Usuario no encontrado.")
-            users[username].update(password=hash_password(new), must_change=True, failed=0, locked_until=None)
-            self._save(users)
+        with _lock, self.db.tx() as conn:
+            self._require(conn, username)
+            self._set_password(conn, username, new, must_change=True)
         self.audit("contrasena_restablecida", username, actor)
 
     def unlock(self, username: str, actor: str) -> None:
-        with _lock:
-            users = self._load()
-            if username not in users:
-                raise AuthError("Usuario no encontrado.")
-            users[username].update(failed=0, locked_until=None)
-            self._save(users)
+        with _lock, self.db.tx() as conn:
+            self._require(conn, username)
+            conn.execute(self.db.sql("UPDATE usuarios SET intentos_fallidos = 0, bloqueado_hasta = NULL WHERE usuario = :u"),
+                         {"u": username})
         self.audit("cuenta_desbloqueada", username, actor)
+
+    def _admins(self, conn) -> int:
+        return int(conn.execute(self.db.sql("SELECT COUNT(*) FROM usuarios WHERE rol = 'administrador'")).scalar())
 
     def set_role(self, username: str, role: str, actor: str) -> None:
         if role not in ROLES:
             raise AuthError("Rol no permitido.")
-        with _lock:
-            users = self._load()
-            if username not in users:
-                raise AuthError("Usuario no encontrado.")
-            if users[username]["role"] == "administrador" and role != "administrador" and self._admins(users) == 1:
+        with _lock, self.db.tx() as conn:
+            user = self._require(conn, username)
+            if user["rol"] == "administrador" and role != "administrador" and self._admins(conn) == 1:
                 raise AuthError("Debe existir al menos un administrador.")
-            users[username]["role"] = role
-            self._save(users)
+            conn.execute(self.db.sql("UPDATE usuarios SET rol = :r WHERE usuario = :u"), {"r": role, "u": username})
         self.audit("rol_cambiado", username, actor, role)
 
     def delete_user(self, username: str, actor: str) -> None:
         if username == actor:
             raise AuthError("No puede eliminar su propia cuenta.")
-        with _lock:
-            users = self._load()
-            if username not in users:
-                raise AuthError("Usuario no encontrado.")
-            if users[username]["role"] == "administrador" and self._admins(users) == 1:
+        with _lock, self.db.tx() as conn:
+            user = self._require(conn, username)
+            if user["rol"] == "administrador" and self._admins(conn) == 1:
                 raise AuthError("Debe existir al menos un administrador.")
-            del users[username]
-            self._save(users)
+            conn.execute(self.db.sql("DELETE FROM usuarios WHERE usuario = :u"), {"u": username})
         self.audit("usuario_eliminado", username, actor)
-
-    @staticmethod
-    def _admins(users: dict) -> int:
-        return sum(u["role"] == "administrador" for u in users.values())

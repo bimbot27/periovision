@@ -1,0 +1,29 @@
+{
+  "estres_sqlite": {
+    "motor": "sqlite",
+    "hilos": 8,
+    "operaciones": 200,
+    "errores": 0,
+    "eventos_escritos": 200,
+    "segundos": 1.7,
+    "operaciones_por_segundo": 117.7,
+    "p50_ms": 6.3,
+    "p95_ms": 195.6,
+    "max_ms": 779.2,
+    "detalle_errores": []
+  },
+  "fecha": "2026-12-05 00:28",
+  "estres_postgresql": {
+    "motor": "postgresql",
+    "hilos": 8,
+    "operaciones": 200,
+    "errores": 0,
+    "eventos_escritos": 200,
+    "segundos": 0.33,
+    "operaciones_por_segundo": 601.6,
+    "p50_ms": 7.3,
+    "p95_ms": 10.2,
+    "max_ms": 238.7,
+    "detalle_errores": []
+  }
+}

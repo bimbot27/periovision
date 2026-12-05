@@ -1,6 +1,7 @@
 """Crea los usuarios iniciales (un administrador y un usuario) con contraseñas aleatorias.
 
-Las contraseñas se guardan cifradas (hash PBKDF2) en datos/usuarios.json y, en claro,
+Las contraseñas se guardan como hash PBKDF2 en la base de datos (PostgreSQL si PERIOVISION_DB_URL
+está definida; si no, SQLite en datos/periovision.db) y, en claro,
 solo una vez en CREDENCIALES_INICIALES.txt para entregarlas. Ambas cuentas deben
 cambiar su contraseña en el primer acceso. Borre ese archivo después de entregarlas.
 

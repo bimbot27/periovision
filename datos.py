@@ -2,20 +2,23 @@
 lectores (I09) y respaldo/restauración con verificación de huellas (RNF07)."""
 from __future__ import annotations
 
+import base64
 import csv
-import re
 import hashlib
 import io
 import json
-import shutil
+import re
 import time
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from decimal import Decimal
+from pathlib import Path
 
 from PIL import Image
+from sqlalchemy import text
 
 import core
+from db import TABLES, from_json, get_database, iso
 
 ORDINAL = {label: i for i, label in enumerate(core.LABELS)}  # Normal < Stage 1 < Stage 2 < Stage 3
 
@@ -98,65 +101,116 @@ def read_readers_csv(data: bytes) -> list[tuple[str, str]]:
 
 
 # ─────────────────────────────── respaldo y restauración ───────────────────────────────
-EXCLUDE = {"respaldos", "respaldos_datos"}
+# El respaldo exporta cada tabla de la base de datos a JSON dentro de un zip con huellas SHA-256.
+# Sirve igual para PostgreSQL (producción) y SQLite (local), y permite pasar datos de uno a otro.
+TS_COLS = {"creado_utc", "ultimo_acceso_utc", "bloqueado_hasta", "registrado_utc", "actualizado_utc", "utc"}
+JSON_COLS = {"informe", "registro_tecnico"}
+DATE_COLS = {"fecha_nacimiento"}
+BIN_COLS = {"informe_pdf", "imagen_anotada"}
+SKIP_COLS = {"auditoria": {"id"}}  # identidad generada por el motor
 
 
-def _data_files(data_dir: Path) -> list[Path]:
-    return [p for p in sorted(data_dir.rglob("*")) if p.is_file()
-            and p.relative_to(data_dir).parts[0] not in EXCLUDE and p.suffix != ".tmp"]
+def _export_value(col: str, value):
+    if value is None:
+        return None
+    if col in BIN_COLS:
+        return {"$b64": base64.b64encode(bytes(value)).decode()}
+    if col in TS_COLS or col in DATE_COLS:
+        return iso(value)
+    if col in JSON_COLS:
+        return from_json(value)
+    if isinstance(value, Decimal):
+        return float(value)
+    return value
 
 
-def create_backup(data_dir: str | Path) -> tuple[bytes, dict]:
-    """Zip con usuarios, configuración, auditoría y casos + manifiesto de huellas SHA-256."""
-    data_dir = Path(data_dir)
-    files = _data_files(data_dir)
-    manifest = {"version": core.VERSION, "creado_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "archivos": {p.relative_to(data_dir).as_posix(): core.sha256(p) for p in files}}
+def _import_value(col: str, value):
+    if value is None:
+        return None
+    if col in BIN_COLS:
+        return base64.b64decode(value["$b64"])
+    if col in JSON_COLS:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if col == "debe_cambiar":
+        return bool(value)
+    return value
+
+
+def export_tables(target) -> dict[str, list[dict]]:
+    db = get_database(target)
+    order = {"auditoria": "id", "hallazgos": "codigo_caso, n"}
+    out = {}
+    for table in TABLES:
+        rows = db.all(f"SELECT * FROM {table} ORDER BY {order.get(table, '1')}")  # noqa: S608 (lista fija)
+        skip = SKIP_COLS.get(table, set())
+        out[table] = [{c: _export_value(c, v) for c, v in r.items() if c not in skip} for r in rows]
+    return out
+
+
+def create_backup(target) -> tuple[bytes, dict]:
+    """Zip con una exportación JSON por tabla + manifiesto de huellas SHA-256 y filas por tabla."""
+    db = get_database(target)
+    tables = export_tables(db)
+    blobs = {f"{t}.json": json.dumps(rows, ensure_ascii=False, indent=1).encode("utf-8") for t, rows in tables.items()}
+    manifest = {"version": core.VERSION, "motor": db.dialect,
+                "creado_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "filas": {t: len(rows) for t, rows in tables.items()},
+                "archivos": {name: hashlib.sha256(blob).hexdigest() for name, blob in blobs.items()}}
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in files:
-            zf.write(p, "datos/" + p.relative_to(data_dir).as_posix())
+        for name, blob in blobs.items():
+            zf.writestr("datos/" + name, blob)
         zf.writestr("manifiesto_respaldo.json", json.dumps(manifest, indent=2, ensure_ascii=False))
     return out.getvalue(), manifest
 
 
-def restore_backup(data: bytes, data_dir: str | Path) -> dict:
-    """Verifica cada huella antes de tocar nada; luego reemplaza los datos. Devuelve el informe."""
+def _insert_sql(table: str, cols: list[str]) -> str:
+    """Plantilla INSERT con marcadores de tipo (db.sql los traduce al motor)."""
+    def mark(c: str) -> str:
+        if c in TS_COLS:
+            return f"@ts(:{c})"
+        if c in JSON_COLS:
+            return f"@json(:{c})"
+        if c in DATE_COLS:
+            return f"@date(:{c})"
+        return f":{c}"
+    return f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(mark(c) for c in cols)})"  # noqa: S608
+
+
+def restore_backup(data: bytes, target) -> dict:
+    """Verifica cada huella antes de tocar nada; luego reemplaza todas las tablas en UNA transacción
+    (si algo falla, la base queda como estaba). Devuelve el informe de la restauración."""
     start = time.perf_counter()
-    data_dir = Path(data_dir)
+    db = get_database(target)
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
         manifest = json.loads(zf.read("manifiesto_respaldo.json"))
     except (zipfile.BadZipFile, KeyError, json.JSONDecodeError) as e:
         raise core.ProductError("El archivo no es un respaldo válido de PerioVision.") from e
-    contents = {}
-    for rel, digest in manifest["archivos"].items():
-        path = PurePosixPath(rel)
-        if ".." in path.parts or path.is_absolute() or path.parts[0] in EXCLUDE:
-            raise core.ProductError("El respaldo contiene rutas no permitidas.")
+    expected = {f"{t}.json" for t in TABLES}
+    if set(manifest.get("archivos", {})) != expected:
+        raise core.ProductError("El respaldo no corresponde a la versión con base de datos (faltan tablas).")
+    tables = {}
+    for name, digest in manifest["archivos"].items():
         try:
-            blob = zf.read("datos/" + rel)
+            blob = zf.read("datos/" + name)
         except KeyError as e:
-            raise core.ProductError(f"Falta {rel} en el respaldo.") from e
+            raise core.ProductError(f"Falta {name} en el respaldo.") from e
         if hashlib.sha256(blob).hexdigest() != digest:
-            raise core.ProductError(f"Huella distinta en {rel}: respaldo dañado o alterado.")
-        contents[rel] = blob
-    staging = data_dir.with_name(data_dir.name + "_restaurando")
-    shutil.rmtree(staging, ignore_errors=True)
-    for rel, blob in contents.items():
-        target = staging / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(blob)
-    for p in data_dir.iterdir() if data_dir.exists() else []:  # conserva respaldos y modelos previos
-        if p.name not in EXCLUDE:
-            shutil.rmtree(p) if p.is_dir() else p.unlink()
-    data_dir.mkdir(parents=True, exist_ok=True)
-    for p in staging.iterdir():
-        shutil.move(str(p), str(data_dir / p.name))
-    shutil.rmtree(staging, ignore_errors=True)
-    verified = all(core.sha256(data_dir / rel) == digest for rel, digest in manifest["archivos"].items())
-    return {"archivos": len(contents), "verificado": verified, "creado_utc": manifest["creado_utc"],
-            "segundos": round(time.perf_counter() - start, 3)}
+            raise core.ProductError(f"Huella distinta en {name}: respaldo dañado o alterado.")
+        tables[name[:-5]] = json.loads(blob)
+    with db.tx() as conn:
+        for table in reversed(TABLES):
+            conn.execute(text(f"DELETE FROM {table}"))  # noqa: S608 (lista fija)
+        for table in TABLES:
+            rows = tables[table]
+            if rows:
+                cols = list(rows[0])
+                conn.execute(db.sql(_insert_sql(table, cols)),
+                             [{c: _import_value(c, r.get(c)) for c in cols} for r in rows])
+    counts = {t: db.count(t) for t in TABLES}
+    return {"archivos": len(tables), "filas": counts, "verificado": counts == manifest["filas"],
+            "creado_utc": manifest["creado_utc"], "segundos": round(time.perf_counter() - start, 3)}
 
 
 def backup_path(folder: Path, suffix: str = "") -> Path:
@@ -165,14 +219,14 @@ def backup_path(folder: Path, suffix: str = "") -> Path:
     return Path(folder) / f"respaldo_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}{suffix}.zip"
 
 
-def auto_backup(data_dir: str | Path, keep: int = 7, max_age_h: float = 24) -> Path | None:
+def auto_backup(data_dir: str | Path, keep: int = 7, max_age_h: float = 24, target=None) -> Path | None:
     """Respaldo diario automático (RNF07): crea uno si el último tiene más de 24 h; conserva 7."""
     folder = Path(data_dir) / "respaldos_datos"
     folder.mkdir(parents=True, exist_ok=True)
     existing = sorted(folder.glob("respaldo_*.zip"))
     if existing and time.time() - existing[-1].stat().st_mtime < max_age_h * 3600:
         return None
-    data, _ = create_backup(data_dir)
+    data, _ = create_backup(target if target is not None else Path(data_dir))
     path = backup_path(folder)
     path.write_bytes(data)
     for old in sorted(folder.glob("respaldo_*.zip"))[:-keep]:
@@ -182,35 +236,40 @@ def auto_backup(data_dir: str | Path, keep: int = 7, max_age_h: float = 24) -> P
 
 # ─────────────────────────────── protección de datos (I11) ───────────────────────────────
 PATH_HINT = re.compile(r"[A-Za-z]:\\|[A-Za-z]:/|/Users/|/home/|\\Users\\\\")
+HASH_ALGORITHMS = ("pbkdf2_sha256",)
+SECRET_FIELD = re.compile(r'"(password|contrasena|clave)"\s*:|contrase(ñ|n)a\s*[:=]', re.I)
 
 
-def audit_data_protection(data_dir: str | Path) -> dict:
-    """Revisa cada archivo de datos (I11 = archivos conformes / archivos revisados × 100).
+def audit_data_protection(target) -> dict:
+    """Revisa los registros de la base (I11 = registros conformes / registros revisados × 100).
 
-    Reglas: contraseñas solo como hash PBKDF2; imágenes archivadas sin metadatos; informes y
-    registros sin rutas locales; auditoría sin campos de contraseña.
+    Unidades revisadas: la tabla de usuarios, la tabla de auditoría y, por cada caso, su informe,
+    su registro técnico y su imagen anotada. Reglas: contraseñas solo como hash PBKDF2; auditoría
+    sin contraseñas; informes y registros sin rutas locales; imágenes sin metadatos.
     """
-    data_dir = Path(data_dir)
+    db = get_database(target)
     reviewed, issues = 0, []
-    users = data_dir / "usuarios.json"
-    if users.exists():
+    users = db.all("SELECT usuario, pwd_algoritmo, pwd_hash FROM usuarios")
+    if users:
         reviewed += 1
-        for name, u in json.loads(users.read_text(encoding="utf-8")).items():
-            if u.get("password", {}).get("algorithm") != "pbkdf2_sha256" or "plain" in json.dumps(u):
-                issues.append(f"usuarios.json: {name} sin hash válido")
-    audit = data_dir / "auditoria.jsonl"
-    if audit.exists():
+        for u in users:
+            if u["pwd_algoritmo"] not in HASH_ALGORITHMS or len(u["pwd_hash"] or "") < 40:
+                issues.append(f"usuarios: {u['usuario']} sin hash válido")
+    audit = db.all("SELECT evento, detalle FROM auditoria")
+    if audit:
         reviewed += 1
-        if re.search(r'"(password|contrasena|clave)"\s*:', audit.read_text(encoding="utf-8")):
-            issues.append("auditoria.jsonl: contiene un campo de contraseña")
-    for f in sorted((data_dir / "casos").rglob("*")) if (data_dir / "casos").exists() else []:
-        if not f.is_file():
-            continue
+        if any(SECRET_FIELD.search(f"{a['evento']} {a['detalle'] or ''}") for a in audit):
+            issues.append("auditoria: contiene un campo de contraseña")
+    for c in db.all("SELECT codigo_caso, informe, registro_tecnico, imagen_anotada FROM casos ORDER BY codigo_caso"):
+        code = c["codigo_caso"]
+        for part in ("informe", "registro_tecnico"):
+            reviewed += 1
+            raw = json.dumps(from_json(c[part]), ensure_ascii=False)
+            if PATH_HINT.search(raw):
+                issues.append(f"casos/{code}/{part}: contiene una ruta local")
         reviewed += 1
-        if f.suffix == ".png" and has_metadata(f.read_bytes()):
-            issues.append(f"{f.relative_to(data_dir).as_posix()}: imagen con metadatos")
-        elif f.suffix in (".json", ".csv") and PATH_HINT.search(f.read_text(encoding="utf-8-sig")):
-            issues.append(f"{f.relative_to(data_dir).as_posix()}: contiene una ruta local")
+        if has_metadata(bytes(c["imagen_anotada"])):
+            issues.append(f"casos/{code}/imagen: imagen con metadatos")
     bad = len({i.split(":")[0] for i in issues})
     return {"revisados": reviewed, "conformes": reviewed - bad, "problemas": issues,
             "indicador_I11": round((reviewed - bad) / reviewed * 100, 1) if reviewed else None}

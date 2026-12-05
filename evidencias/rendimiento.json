@@ -1,31 +1,31 @@
 {
   "inferencia_modelo": {
     "n": 100,
-    "p50_ms": 35.0,
-    "p95_ms": 43.1,
-    "max_ms": 79.7,
-    "min_ms": 30.8
+    "p50_ms": 30.4,
+    "p95_ms": 33.0,
+    "max_ms": 36.3,
+    "min_ms": 28.2
   },
   "carga_a_visualizacion": {
     "n": 100,
-    "p50_ms": 50.3,
-    "p95_ms": 57.5,
-    "max_ms": 60.7,
-    "min_ms": 44.8
+    "p50_ms": 43.4,
+    "p95_ms": 47.5,
+    "max_ms": 49.1,
+    "min_ms": 41.0
   },
   "informe_y_guardado": {
     "n": 20,
-    "p50_ms": 100.4,
-    "p95_ms": 110.8,
-    "max_ms": 126.6,
-    "min_ms": 95.7
+    "p50_ms": 97.0,
+    "p95_ms": 103.2,
+    "max_ms": 107.0,
+    "min_ms": 95.6
   },
   "inicio_de_sesion": {
     "n": 10,
-    "p50_ms": 368.1,
-    "p95_ms": 410.9,
-    "max_ms": 410.9,
-    "min_ms": 355.1
+    "p50_ms": 351.7,
+    "p95_ms": 361.9,
+    "max_ms": 361.9,
+    "min_ms": 347.6
   },
   "entorno": {
     "cpu": "AMD64 Family 23 Model 113 Stepping 0, AuthenticAMD",

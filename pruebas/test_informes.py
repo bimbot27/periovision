@@ -9,6 +9,7 @@ import unittest
 from auth import AuthError, UserStore, validate_profile
 from core import Case, DemoDetector, draw_detections, make_demo
 from informe import CaseArchive, build_report, report_csv, report_pdf
+from pruebas.apoyo import asegurar_usuario
 
 PERFIL = {"nombres": "ana maría", "apellidos": "quispe rojas", "correo": "Ana.Quispe@Ejemplo.pe",
           "cop": "012345", "especialidad": "Periodoncia", "fecha_nacimiento": "1990-05-17"}
@@ -59,6 +60,7 @@ class InformesTests(unittest.TestCase):
 
     def test_44_historial_guarda_y_lista_quien_valido(self):
         archive = CaseArchive(self.root / "casos")
+        asegurar_usuario(archive.db, "ana.quispe", perfil=PERFIL)
         report = self.report()
         archive.save(self.case, report, draw_detections(self.case.image, []))
         listed = archive.list()
@@ -68,9 +70,10 @@ class InformesTests(unittest.TestCase):
         for kind in ("pdf", "csv", "json"):
             data, name, _ = archive.file("DEMO01", kind)
             self.assertTrue(data and name.startswith("DEMO01_"))
-        self.assertTrue(json.loads((archive.folder("DEMO01") / "registro_tecnico.json").read_text(encoding="utf-8"))["runs"])
+        self.assertTrue(archive.technical_record("DEMO01")["runs"])
+        self.assertEqual(json.loads(archive.file("DEMO01", "json")[0])["codigo_caso"], "DEMO01")
         with self.assertRaises(Exception):
-            archive.folder("../fuera")
+            archive.check_code("../fuera")
 
 
 if __name__ == "__main__":

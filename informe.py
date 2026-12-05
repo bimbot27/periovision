@@ -11,13 +11,14 @@ import io
 import json
 import os
 import re
-import shutil
 from datetime import datetime
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 import core
+from db import from_json, get_database
+from db import utc_now as db_utc_now
 
 DESCRIPTIONS = {
     "Normal": "Sin signos de pérdida ósea periodontal",
@@ -256,52 +257,117 @@ def report_pdf(report: dict, annotated: Image.Image) -> bytes:
 
 
 # ─────────────────────────────── historial ───────────────────────────────
+def confirmed_items(snapshot: dict) -> list[dict]:
+    """Cuadros que el profesional confirmó en la última revisión: los del modelo si aceptó, los
+    corregidos si corrigió y ninguno si rechazó (descartar)."""
+    if not snapshot.get("runs") or not snapshot.get("reviews"):
+        return []
+    run, review = snapshot["runs"][-1], snapshot["reviews"][-1]
+    if review.get("run_id") != run["run_id"] or review["action"] == "descartar":
+        return []
+    return review["revised"] if review["action"] == "corregir" else run["original"]
+
+
 class CaseArchive:
-    """Guarda cada caso validado en datos/casos/<código>/ para poder reconsultarlo."""
+    """Historial de casos validados en la base de datos (tablas casos y hallazgos; ver sql/).
+
+    `target`: URL de la base, objeto Database o ruta de la carpeta de datos (ver db.get_database).
+    Guardar un código que ya existe actualiza el caso (nueva validación) y reemplaza sus hallazgos.
+    """
 
     FILES = {"pdf": ("informe.pdf", "application/pdf"), "json": ("informe.json", "application/json"),
              "csv": ("informe.csv", "text/csv")}
 
-    def __init__(self, root: str | Path):
-        self.root = Path(root)
+    def __init__(self, target):
+        self.db = get_database(target)
 
-    def folder(self, code: str) -> Path:
-        if not CODE_RE.fullmatch(code):
+    @staticmethod
+    def check_code(code: str) -> str:
+        if not CODE_RE.fullmatch(code or ""):
             raise core.ProductError("Código de caso inválido.")
-        return self.root / code
+        return code
 
-    def save(self, case: core.Case, report: dict, annotated: Image.Image) -> Path:
-        folder = self.folder(report["codigo_caso"])
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "informe.json").write_bytes(report_json(report))
-        (folder / "informe.csv").write_bytes(report_csv(report))
-        (folder / "informe.pdf").write_bytes(report_pdf(report, annotated))
-        annotated.save(folder / "anotada.png")
-        (folder / "registro_tecnico.json").write_text(
-            json.dumps(case.snapshot(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-        return folder
+    def save(self, case: core.Case, report: dict, annotated: Image.Image) -> str:
+        code = self.check_code(report["codigo_caso"])
+        snap = case.snapshot()
+        png = io.BytesIO()
+        annotated.convert("RGB").save(png, format="PNG")  # PNG nuevo: sin EXIF ni metadatos del original
+        size = tuple(snap["size"])
+        params = {
+            "c": code, "u": report["profesional"]["usuario"], "r": report["resultado_validacion"],
+            "fa": report["fecha_analisis"], "fv": report["fecha_validacion"], "h": snap.get("input_sha256"),
+            "inf": report_json(report).decode("utf-8"),
+            "reg": json.dumps(snap, ensure_ascii=False, allow_nan=False),
+            "pdf": report_pdf(report, annotated), "img": png.getvalue(), "t": db_utc_now(),
+        }
+        db = self.db
+        with db.tx() as conn:
+            exists = conn.execute(db.sql("SELECT 1 FROM casos WHERE codigo_caso = :c @lock"),
+                                  {"c": code}).first() is not None
+            if exists:
+                conn.execute(db.sql(
+                    "UPDATE casos SET usuario = :u, resultado = :r, fecha_analisis = :fa, fecha_validacion = :fv, "
+                    "huella_imagen = :h, informe = @json(:inf), registro_tecnico = @json(:reg), "
+                    "informe_pdf = :pdf, imagen_anotada = :img, actualizado_utc = @ts(:t) "
+                    "WHERE codigo_caso = :c"), params)
+                conn.execute(db.sql("DELETE FROM hallazgos WHERE codigo_caso = :c"), {"c": code})
+            else:
+                conn.execute(db.sql(
+                    "INSERT INTO casos (codigo_caso, usuario, resultado, fecha_analisis, fecha_validacion, "
+                    "huella_imagen, informe, registro_tecnico, informe_pdf, imagen_anotada, registrado_utc) "
+                    "VALUES (:c, :u, :r, :fa, :fv, :h, @json(:inf), @json(:reg), :pdf, :img, "
+                    "@ts(:t))"), params)
+            items = confirmed_items(snap)
+            if items:
+                conn.execute(db.sql(
+                    "INSERT INTO hallazgos (codigo_caso, n, clase, confianza, ubicacion, x1, y1, x2, y2) "
+                    "VALUES (:c, :n, :clase, :conf, :ub, :x1, :y1, :x2, :y2)"),
+                    [{"c": code, "n": n, "clase": i["class"][:20], "conf": round(float(i["confidence"]), 4),
+                      "ub": location(i["box"], size), "x1": float(i["box"][0]), "y1": float(i["box"][1]),
+                      "x2": float(i["box"][2]), "y2": float(i["box"][3])} for n, i in enumerate(items, 1)])
+        return code
 
     def list(self) -> list[dict]:
-        if not self.root.exists():
-            return []
-        items = []
-        for f in self.root.glob("*/informe.json"):
-            try:
-                items.append(json.loads(f.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
-                continue
+        rows = self.db.all("SELECT informe FROM casos ORDER BY registrado_utc DESC, codigo_caso")
+        items = [from_json(r["informe"]) for r in rows]
         key = lambda r: datetime.strptime(r["fecha_validacion"], "%d/%m/%Y %H:%M")
         return sorted(items, key=key, reverse=True)
 
+    def _row(self, code: str, columns: str) -> dict:
+        row = self.db.one(f"SELECT {columns} FROM casos WHERE codigo_caso = :c", c=self.check_code(code))  # noqa: S608
+        if row is None:
+            raise core.ProductError(f"No existe el caso {code}.")
+        return row
+
+    def report(self, code: str) -> dict:
+        return from_json(self._row(code, "informe")["informe"])
+
+    def technical_record(self, code: str) -> dict:
+        return from_json(self._row(code, "registro_tecnico")["registro_tecnico"])
+
+    def findings(self, code: str) -> list[dict]:
+        rows = self.db.all("SELECT n, clase, confianza, ubicacion, x1, y1, x2, y2 FROM hallazgos "
+                           "WHERE codigo_caso = :c ORDER BY n", c=self.check_code(code))
+        return [{**r, "confianza": float(r["confianza"])} for r in rows]
+
     def file(self, code: str, kind: str) -> tuple[bytes, str, str]:
         name, mime = self.FILES[kind]
-        return (self.folder(code) / name).read_bytes(), f"{code}_{name}", mime
+        if kind == "pdf":
+            data = bytes(self._row(code, "informe_pdf")["informe_pdf"])
+        else:
+            report = self.report(code)
+            data = report_json(report) if kind == "json" else report_csv(report)
+        return data, f"{code}_{name}", mime
 
-    def image(self, code: str) -> Path:
-        return self.folder(code) / "anotada.png"
+    def image(self, code: str) -> bytes | None:
+        try:
+            return bytes(self._row(code, "imagen_anotada")["imagen_anotada"])
+        except core.ProductError:
+            return None
 
     def size_mb(self) -> float:
-        return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file()) / 1e6 if self.root.exists() else 0.0
+        total = self.db.scalar("SELECT COALESCE(SUM(LENGTH(informe_pdf) + LENGTH(imagen_anotada)), 0) FROM casos")
+        return float(total or 0) / 1e6
 
     def delete(self, code: str) -> None:
-        shutil.rmtree(self.folder(code), ignore_errors=True)
+        self.db.run("DELETE FROM casos WHERE codigo_caso = :c", c=self.check_code(code))

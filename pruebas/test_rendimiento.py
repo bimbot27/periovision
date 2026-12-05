@@ -13,7 +13,7 @@ from pathlib import Path
 from auth import UserStore
 from core import Case, draw_detections
 from informe import CaseArchive, build_report, report_csv, report_pdf
-from pruebas.apoyo import PASSWORD, PERFIL, ROOT, SAMPLE, percentile, real_detector
+from pruebas.apoyo import PASSWORD, PERFIL, ROOT, SAMPLE, asegurar_usuario, percentile, real_detector
 
 RESULTS: dict = {}
 
@@ -64,6 +64,7 @@ class RendimientoTests(unittest.TestCase):
         case = Case(SAMPLE, "INFORME"); case.quality(True); run = case.infer(self.det); case.review("aceptar", "qa_user")
         annotated = draw_detections(case.image, run["original"])
         archive = CaseArchive(Path(tempfile.mkdtemp()) / "casos")
+        asegurar_usuario(archive.db, "qa.user", perfil=PERFIL)
         times = []
         for _ in range(20):
             t = time.perf_counter()

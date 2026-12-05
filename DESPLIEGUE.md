@@ -1,27 +1,25 @@
-# Despliegue preliminar en Streamlit Community Cloud
+# Despliegue en Streamlit Community Cloud con PostgreSQL (Neon)
 
-PerioVision está publicado desde el repositorio privado `bimbot27/periovision` (versión vigente 1.2.1). Esta guía documenta cómo se hizo y cómo repetirlo con otra cuenta.
+PerioVision 1.3.0 se publica desde el repositorio `bimbot27/periovision` en Streamlit Community Cloud y guarda sus datos en una base PostgreSQL gestionada en Neon. Esta guía documenta cómo se hizo y cómo repetirlo con otra cuenta.
 
-> **Alcance del despliegue preliminar.** Es una demostración técnica con datos sintéticos o de ejemplo. No cargues radiografías de pacientes reales en la nube sin la autorización del cliente y el protocolo de datos (RNF10). El sistema de archivos de Streamlit Cloud se borra cuando la app se reinicia: usuarios, casos y auditoría se pierden. Antes de cada reinicio, descarga un respaldo desde **Respaldos**.
+> **Alcance.** Es una demostración técnica con datos de ejemplo. No cargues radiografías de pacientes reales en la nube sin la autorización del cliente y el protocolo de datos (RNF10).
 
-## 1. Subir el repositorio a GitHub
+## 1. Crear la base de datos en Neon
 
-1. Crea un repositorio **privado** en GitHub (por ejemplo, `periovision`).
-2. Desde la carpeta `proyecto`:
+1. Entra a [neon.tech](https://neon.tech) con tu cuenta de GitHub y crea un proyecto (por ejemplo, `periovision`, región más cercana a Lima: `AWS us-east-1` o `sa-east-1`).
+2. En **Connection Details** elige la base `neondb` (o crea `periovision`) y copia la **Connection string**. Tiene esta forma:
 
-   ```bash
-   git remote add origin https://github.com/<tu-usuario>/periovision.git
-   git push -u origin main --tags
+   ```
+   postgresql://USUARIO:CLAVE@ep-XXXX.REGION.aws.neon.tech/neondb?sslmode=require
    ```
 
-`.gitignore` deja fuera los datos de uso (`datos/`), las credenciales, los secretos y los pesos (`*.pt`).
+3. No hace falta crear tablas a mano: la app ejecuta `sql/postgresql/01_esquema.sql` y `sql/02_datos_iniciales.sql` al iniciar. Ambos scripts son idempotentes (no borran datos). Si prefieres crearlas antes, pega esos dos scripts en el **SQL Editor** de Neon.
+
+La cadena de conexión es un secreto: nunca la subas al repositorio ni la pegues en un informe.
 
 ## 2. Publicar los pesos del modelo
 
-**Opción vigente: B** (cambio CC-S3-06, 08/11/2026): `best.pt` está en el repositorio privado. La opción A queda disponible si el repositorio deja de ser privado.
-
-- **A. URL privada (recomendada, respeta la custodia separada de los pesos):** sube `best.pt` a un almacenamiento con enlace privado y ponlo en los secrets (paso 4) junto con su huella. La app descarga los pesos una vez y los descarta si la huella no coincide.
-- **B. Repositorio privado:** `git add -f best.pt` y haz un commit. Es más simple, pero los pesos quedan dentro del repositorio técnico.
+`best.pt` está en el repositorio (cambio CC-S3-06). Alternativa: súbelo a un almacenamiento con enlace privado y ponlo en los secrets (`model_url` y `model_sha256`); la app lo descarga una vez y lo descarta si la huella no coincide.
 
 Huella SHA-256 de `best.pt` (versión actual):
 
@@ -35,43 +33,54 @@ Huella SHA-256 de `best.pt` (versión actual):
 2. **Create app** › repositorio `periovision`, rama `main`, archivo `app.py`.
 3. **Advanced settings** › Python **3.12**.
 
-Streamlit Cloud instala `packages.txt` (librerías del sistema para OpenCV) y `requirements.txt` (versiones fijadas; PyTorch solo CPU).
+Streamlit Cloud instala `packages.txt` (librerías del sistema para OpenCV) y `requirements.txt` (versiones fijadas; PyTorch solo CPU; SQLAlchemy y psycopg para PostgreSQL).
 
 ## 4. Configurar los secrets
 
-En **Advanced settings › Secrets**, pega el contenido de `.streamlit/secrets.toml.example` con valores reales:
+En **App settings › Secrets**, pega el contenido de `.streamlit/secrets.toml.example` con valores reales:
 
 ```toml
 [periovision]
+database_url = "<Connection string de Neon>"
 admin_user = "admin"
 admin_password = "<clave inicial segura>"
-model_url = "<enlace privado a best.pt>"          # solo opción A
+model_url = "<enlace privado a best.pt>"          # solo si best.pt no está en el repositorio
 model_sha256 = "0ddce02e5149067d01464c4ee611e2fb6beb87f2f4a9f23934822da76b355eaa"
 ```
 
-El administrador inicial se crea solo si no hay usuarios y debe cambiar la clave al entrar.
+Guarda los secrets: la app se reinicia sola. El administrador inicial se crea solo si la tabla `usuarios` está vacía y debe cambiar la clave al entrar. En **Estado del sistema** se ve el motor de base de datos en uso (por ejemplo, `PostgreSQL ep-xxxx.../neondb`).
+
+Sin `database_url` la app funciona con SQLite local, pero en Streamlit Cloud ese archivo se borra en cada reinicio.
 
 ### Quién puede abrir la app
 
-Una app desplegada desde un repositorio privado queda **solo por invitación**: quien no inició sesión ve "You do not have access to this app". En **App settings › Sharing**:
+En **App settings › Sharing**:
 
-- **Recomendado para la sustentación:** agrega como espectadores los correos del docente y del cliente.
-- **Abrirla a cualquiera:** activa "This app is public". En ese caso, por la licencia AGPL-3.0 de Ultralytics, cualquier usuario puede pedir el código fuente; la app ya muestra ese aviso en la pantalla de acceso.
+- **Para la sustentación:** agrega como espectadores los correos del docente y del cliente, o activa "This app is public".
+- Por la licencia AGPL-3.0 de Ultralytics, cualquier usuario de la app puede pedir el código fuente; la app muestra ese aviso en la pantalla de acceso y el repositorio es público.
 
 ## 5. Validar el despliegue
 
-Después de publicar, sigue la lista de `evidencias/validacion_tecnica.md`:
-
-1. La app abre y muestra el acceso con `periovision-1.2.1` y el aviso de licencia AGPL-3.0.
-2. El administrador entra, cambia la clave y ve **Estado del sistema** con el modelo Activo.
+1. La app abre y muestra el acceso con `periovision-1.3.0` y el aviso de licencia AGPL-3.0.
+2. El administrador entra, cambia la clave y ve **Estado del sistema** con el modelo Activo y la base PostgreSQL.
 3. **Modelo y calibración › Verificar modelo** muestra las cuatro clases.
 4. Crea un usuario con COP, entra con él, analiza `ejemplos/radiografia_ejemplo.jpg`, registra la revisión y descarga el PDF.
-5. **Pruebas QA › Ejecutar pruebas** da APTA.
-6. Descarga un respaldo desde **Respaldos**.
+5. **Reinicia la app** (App settings › Reboot) y comprueba que el usuario y el caso siguen en el **Historial**: los datos persisten en Neon.
+6. En el **SQL Editor** de Neon ejecuta las consultas de `sql/03_consultas.sql` para ver los casos, hallazgos y eventos registrados.
+7. **Pruebas QA › Ejecutar pruebas** da APTA. Descarga un respaldo desde **Respaldos**.
 
-## Volver a la versión anterior
+## Pruebas contra PostgreSQL
+
+GitHub Actions levanta un servicio PostgreSQL 16 en cada `push` y ejecuta las pruebas 133 (recorrido completo) y 134 (estrés) contra él. En local:
+
+```powershell
+$env:PERIOVISION_TEST_PG_URL = "postgresql://postgres:CLAVE@localhost:5432/postgres"
+.venv\Scripts\python.exe -m unittest pruebas.test_base_datos -v
+```
+
+## Volver a una versión anterior
 
 ```bash
-git checkout v1.0.0     # demo original
+git checkout v1.2.1     # última versión con archivos JSON
 git checkout main       # versión vigente
 ```

@@ -37,7 +37,7 @@ class SistemaMvpTests(unittest.TestCase):
         self.assertEqual(title(at), "Estado del sistema")
         backups = list((self.data.path / "respaldos_datos").glob("respaldo_*.zip"))
         self.assertEqual(len(backups), 1)
-        self.assertIn("respaldo_automatico", (self.data.path / "auditoria.jsonl").read_text(encoding="utf-8"))
+        self.assertIn("respaldo_automatico", self.data.store.audit_jsonl().decode("utf-8"))
 
     def test_116_crear_respaldo_desde_la_pagina(self):
         at = goto(logged_app("qa.admin", "administrador").run(), "respaldos")
@@ -56,15 +56,16 @@ class SistemaMvpTests(unittest.TestCase):
         self.assertIn("No evaluables", " ".join(m.value for m in at.markdown))
 
     def test_118_arranque_en_la_nube_crea_administrador_desde_secrets(self):
-        (self.data.path / "usuarios.json").unlink()
+        self.data.store.db.run("DELETE FROM usuarios")  # base recién creada en la nube: sin usuarios
         at = app_test()
         at.secrets["periovision"] = {"admin_user": "cloud.admin", "admin_password": "Nube-Inicial-2026!"}
         at.run()
         self.assertFalse(at.exception)
-        users = json.loads((self.data.path / "usuarios.json").read_text(encoding="utf-8"))
-        self.assertEqual(users["cloud.admin"]["role"], "administrador")
-        self.assertTrue(users["cloud.admin"]["must_change"])
-        self.assertNotIn("Nube-Inicial-2026!", json.dumps(users))
+        users = {u["usuario"]: u for u in self.data.store.list_users()}
+        self.assertEqual(users["cloud.admin"]["rol"], "administrador")
+        self.assertTrue(users["cloud.admin"]["debe_cambiar"])
+        raw = json.dumps(self.data.store.db.all("SELECT * FROM usuarios"), default=str)
+        self.assertNotIn("Nube-Inicial-2026!", raw)
 
     def test_124_descarga_del_modelo_verificada_por_huella(self):
         import hashlib

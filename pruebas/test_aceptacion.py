@@ -10,7 +10,8 @@ import core
 from auth import UserStore
 from core import Case, ProductError, draw_detections
 from informe import CaseArchive, build_report, report_pdf
-from pruebas.apoyo import PASSWORD, PERFIL, SAMPLE, TempData, goto, logged_app, pages, real_detector, title
+from pruebas.apoyo import (PASSWORD, PERFIL, SAMPLE, TempData, asegurar_usuario, goto, logged_app, pages,
+                           real_detector, title)
 
 
 class AceptacionTests(unittest.TestCase):
@@ -95,6 +96,7 @@ class AceptacionTests(unittest.TestCase):
 
     def test_77_cliente_informe_identifica_profesional_e_historial_por_estado(self):
         archive = CaseArchive(self.root / "casos")
+        asegurar_usuario(archive.db, "qa.user", perfil=PERFIL)
         for code, action in (("ACEP_A", "aceptar"), ("ACEP_R", "descartar")):
             case = Case(SAMPLE, code); case.quality(True); case.infer(self.det); case.review(action, "qa_user")
             archive.save(case, build_report(case, "qa.user", PERFIL), draw_detections(case.image, []))

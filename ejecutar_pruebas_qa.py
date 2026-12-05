@@ -46,7 +46,10 @@ GROUPS = [
     (102, 113, "Funciones que completan el MVP"),
     (114, 121, "Sistema (funciones del MVP)"),
     (122, 123, "Protección de datos y secretos"),
-    (124, 199, "Sistema (despliegue en la nube)"),
+    (124, 125, "Sistema (despliegue en la nube)"),
+    (126, 133, "Base de datos transaccional"),
+    (134, 134, "Estrés"),
+    (135, 199, "Otro"),
 ]
 
 # Tipo de prueba por archivo (las documentadas 01-30 forman la batería de regresión).
@@ -57,6 +60,7 @@ TYPES = {
     "test_aceptacion": "Aceptación", "test_humo": "Humo", "test_rendimiento": "Rendimiento",
     "test_seguridad_app": "Seguridad", "test_usabilidad": "Usabilidad",
     "test_sprint3": "Funcional (MVP completo)", "test_sistema_mvp": "Sistema",
+    "test_base_datos": "Base de datos y estrés",
 }
 
 

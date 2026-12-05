@@ -49,6 +49,22 @@ class TempData:
         self._tmp.cleanup()
 
 
+def asegurar_usuario(target, usuario: str = "qa.user", rol: str = "usuario", perfil: dict | None = None):
+    """La tabla casos referencia a usuarios (clave foránea): crea el profesional si aún no existe."""
+    from auth import UserStore
+    store = UserStore(target)
+    if not store.exists(usuario):
+        store.create_user(usuario, PASSWORD, rol, must_change=False, profile=perfil)
+    return store
+
+
+def volcado_usuarios(store) -> tuple[str, list[dict]]:
+    """Filas completas de la tabla usuarios (texto JSON y lista) para revisar qué se guarda."""
+    import json
+    rows = store.db.all("SELECT * FROM usuarios ORDER BY usuario")
+    return json.dumps(rows, default=str, ensure_ascii=False), rows
+
+
 def app_test(timeout: int = 120):
     from streamlit.testing.v1 import AppTest
     return AppTest.from_file(str(ROOT / "app.py"), default_timeout=timeout)

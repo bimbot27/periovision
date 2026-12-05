@@ -138,31 +138,39 @@ class Sprint3Tests(unittest.TestCase):
         data_dir = self.root / "datos"
         store = UserStore(data_dir / "usuarios.json")
         store.create_user("ana", PASSWORD, "usuario", must_change=False)
-        (data_dir / "casos" / "C1").mkdir(parents=True); (data_dir / "casos" / "C1" / "informe.json").write_text('{"x":1}')
+        from informe import CaseArchive, build_report
+        from pruebas.apoyo import PERFIL
+        case = Case(SAMPLE, "C1"); case.quality(True); case.infer(real_detector()); case.review("aceptar", "ana")
+        CaseArchive(store.db).save(case, build_report(case, "ana", PERFIL), case.image)
         backup, manifest = datos.create_backup(data_dir)
-        self.assertEqual(set(manifest["archivos"]), {"usuarios.json", "auditoria.jsonl", "casos/C1/informe.json"})
-        (data_dir / "usuarios.json").write_text("{}")  # pérdida simulada
-        (data_dir / "casos" / "C1" / "informe.json").unlink()
+        self.assertEqual(set(manifest["archivos"]), {f"{t}.json" for t in
+                                                     ("roles", "usuarios", "configuracion", "casos", "hallazgos", "auditoria")})
+        self.assertEqual((manifest["filas"]["usuarios"], manifest["filas"]["casos"]), (1, 1))
+        store.db.run("DELETE FROM casos"); store.db.run("DELETE FROM usuarios")  # pérdida simulada
         report = datos.restore_backup(backup, data_dir)
-        self.assertTrue(report["verificado"]); self.assertEqual(report["archivos"], 3)
+        self.assertTrue(report["verificado"]); self.assertEqual(report["archivos"], 6)
+        self.assertEqual(report["filas"]["casos"], 1)
         self.assertLess(report["segundos"], 4 * 3600)  # RNF07: restauración <= 4 h
         self.assertEqual(store.authenticate("ana", PASSWORD)["usuario"], "ana")
 
     def test_111_respaldo_alterado_se_rechaza_sin_tocar_datos(self):
+        from db import get_database, load_settings, save_settings
         data_dir = self.root / "datos"; data_dir.mkdir()
-        (data_dir / "config.json").write_text('{"conf": 0.25}')
+        db = get_database(data_dir)
+        save_settings(db, {"conf": 0.25})
         backup, _ = datos.create_backup(data_dir)
         zin = zipfile.ZipFile(io.BytesIO(backup)); out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as zf:
             for name in zin.namelist():
-                zf.writestr(name, b'{"conf": 0.99}' if name.endswith("config.json") else zin.read(name))
-        (data_dir / "config.json").write_text('{"conf": 0.30}')
+                blob = zin.read(name)
+                zf.writestr(name, blob.replace(b"0.25", b"0.99") if name.endswith("configuracion.json") else blob)
+        save_settings(db, {"conf": 0.30})
         with self.assertRaisesRegex(ProductError, "Huella distinta"):
             datos.restore_backup(out.getvalue(), data_dir)
-        self.assertEqual(json.loads((data_dir / "config.json").read_text())["conf"], 0.30)
+        self.assertEqual(load_settings(db, {})["conf"], 0.30)  # la base no se tocó
 
     def test_112_respaldo_diario_automatico_conserva_siete(self):
-        data_dir = self.root / "datos"; data_dir.mkdir(); (data_dir / "config.json").write_text("{}")
+        data_dir = self.root / "datos"; data_dir.mkdir()
         self.assertIsNotNone(datos.auto_backup(data_dir))
         self.assertIsNone(datos.auto_backup(data_dir))  # ya hay uno de hoy
         folder = data_dir / "respaldos_datos"
@@ -197,7 +205,9 @@ class Sprint3Tests(unittest.TestCase):
         ok = datos.audit_data_protection(data_dir)
         self.assertEqual(ok["indicador_I11"], 100.0)
         self.assertEqual(ok["problemas"], [])
-        (data_dir / "casos" / "PROT01" / "informe.json").write_text('{"ruta": "C:/Users/ana/paciente.jpg"}', encoding="utf-8")
+        db = UserStore(data_dir / "usuarios.json").db
+        db.run("UPDATE casos SET informe = @json(:j) WHERE codigo_caso = 'PROT01'",
+               j='{"ruta": "C:/Users/ana/paciente.jpg"}')
         bad = datos.audit_data_protection(data_dir)
         self.assertLess(bad["indicador_I11"], 100.0)
         self.assertTrue(any("ruta local" in i for i in bad["problemas"]))

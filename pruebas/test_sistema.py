@@ -51,9 +51,8 @@ class SistemaTests(unittest.TestCase):
 
     def test_67_perfil_obligatorio_para_usuario(self):
         self.data.store.update_profile("qa.user", PERFIL, "qa.admin", allow_cop=True)
-        users = json.loads(self.data.store.path.read_text(encoding="utf-8"))
-        users["qa.user"]["profile"] = {}
-        self.data.store.path.write_text(json.dumps(users), encoding="utf-8")
+        self.data.store.db.run("UPDATE usuarios SET nombres = NULL, apellidos = NULL, correo = NULL, cop = NULL, "
+                               "especialidad = NULL, fecha_nacimiento = NULL WHERE usuario = 'qa.user'")
         at = self.login("qa.user")
         self.assertEqual(title(at), "Completa tu perfil")
         self.assertIn("N.º de COP (Colegio Odontológico del Perú)", [t.label for t in at.text_input])
@@ -81,8 +80,8 @@ class SistemaTests(unittest.TestCase):
         at = goto(logged_app("qa.admin", "administrador").run(), "modelo")
         at.slider[0].set_value(0.40)
         next(b for b in at.button if b.label == "Guardar calibración").click().run()
-        cfg = json.loads((self.data.path / "config.json").read_text(encoding="utf-8"))
-        self.assertAlmostEqual(cfg["conf"], 0.40)
+        row = self.data.store.db.one("SELECT valor FROM configuracion WHERE clave = 'conf'")
+        self.assertAlmostEqual(json.loads(row["valor"]), 0.40)
         user = logged_app("qa.user", "usuario", PERFIL).run()
         self.assertEqual(len(user.slider) + len(user.select_slider) + len(user.checkbox), 0)
 

@@ -15,7 +15,7 @@ import core
 from auth import UserStore
 from core import Case, DemoDetector, ProductError, draw_detections, make_demo
 from informe import CaseArchive, build_report, report_csv
-from pruebas.apoyo import PASSWORD, PERFIL, ROOT, TempData, goto, logged_app, pages
+from pruebas.apoyo import PASSWORD, PERFIL, ROOT, TempData, goto, logged_app, pages, volcado_usuarios
 
 
 class SeguridadAppTests(unittest.TestCase):
@@ -58,7 +58,7 @@ class SeguridadAppTests(unittest.TestCase):
         archive = CaseArchive(self.root / "casos")
         for code in ("../fuera", "..\\fuera", "a/b", "C:x", ""):
             with self.assertRaises(ProductError, msg=code):
-                archive.folder(code)
+                archive.check_code(code)
         for code in ("../x", "=1+1", "con espacios"):
             with self.assertRaises(ProductError):
                 Case(self.root / "DEMO01.png", code)
@@ -103,16 +103,18 @@ class SeguridadAppTests(unittest.TestCase):
     def test_94_registros_sin_secretos_ni_rutas_locales(self):
         data = TempData()
         try:
-            raw = data.store.path.read_text(encoding="utf-8")
+            raw, rows = volcado_usuarios(data.store)
             self.assertNotIn(PASSWORD, raw)
-            self.assertTrue(all(u["password"]["algorithm"] == "pbkdf2_sha256" for u in json.loads(raw).values()))
+            self.assertTrue(all(u["pwd_algoritmo"] == "pbkdf2_sha256" for u in rows))
             self.case.review("aceptar", "qa_user")
-            folder = CaseArchive(data.path / "casos").save(
-                self.case, build_report(self.case, "qa.user", PERFIL), draw_detections(self.case.image, []))
-            for f in folder.glob("*.json"):
-                text = f.read_text(encoding="utf-8")
+            archive = CaseArchive(data.path / "casos")
+            code = archive.save(self.case, build_report(self.case, "qa.user", PERFIL), draw_detections(self.case.image, []))
+            texts = [archive.file(code, "json")[0].decode("utf-8"), json.dumps(archive.technical_record(code)),
+                     data.store.audit_jsonl().decode("utf-8")]
+            for text in texts:
                 self.assertNotIn(str(self.root), text)
                 self.assertNotIn("DEMO01.png", text)
+                self.assertNotIn(PASSWORD, text)
         finally:
             data.close()
 
