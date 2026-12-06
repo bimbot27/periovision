@@ -19,3 +19,8 @@ SECRETS_STREAMLIT.txt
 
 # Copia de la demo original: su historial queda en la etiqueta v1.0.0
 respaldo_original/
+
+# Neon: credenciales que escribe `neon init` (nunca van al repositorio)
+.env
+.env.*
+.neon
